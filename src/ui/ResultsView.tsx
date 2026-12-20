@@ -3,6 +3,8 @@ import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import Animated, { FadeInDown, FadeInUp, ZoomIn } from 'react-native-reanimated';
 import { getWallpaper } from '../content/wallpapers';
+import { formatSpeed } from '../engine/progress';
+import type { TierCount } from '../engine/progress';
 import { copy, difficultyLabel, judgmentLabel } from '../i18n/fr';
 import type { ScoreState } from '../engine/scoring';
 import type { Difficulty, Rank } from '../engine/types';
@@ -17,6 +19,11 @@ export function ResultsView({
   score,
   accuracy,
   rank,
+  stars,
+  crowns,
+  speed,
+  bestScore,
+  isRecord,
   onReplay,
   onLibrary,
 }: {
@@ -26,6 +33,11 @@ export function ResultsView({
   score: ScoreState;
   accuracy: number;
   rank: Rank;
+  stars: TierCount;
+  crowns: TierCount;
+  speed: number;
+  bestScore: number;
+  isRecord: boolean;
   onReplay: () => void;
   onLibrary: () => void;
 }) {
@@ -48,6 +60,7 @@ export function ResultsView({
           {title}
         </Animated.Text>
         <Text style={[styles.diff, { color: theme.accent }]}>{difficultyLabel[difficulty]}</Text>
+        {isRecord ? <Text style={[styles.record, { color: theme.hit }]}>{copy.newRecord}</Text> : null}
         <Animated.Text entering={ZoomIn.delay(120).springify()} style={[styles.rank, { color: rankColor[rank] }]}>
           {rank}
         </Animated.Text>
@@ -55,12 +68,20 @@ export function ResultsView({
           {formatScore(shown)}
         </Animated.Text>
         <Text style={styles.scoreLabel}>{copy.score}</Text>
-        <Animated.View entering={FadeInUp.delay(240)} style={styles.grid}>
+        <Text style={styles.bestLine}>
+          {copy.best} · {formatScore(bestScore)}
+        </Text>
+        <Animated.View entering={FadeInUp.delay(220)} style={styles.medals}>
+          <Medal label={copy.stars} value={`${'★'.repeat(stars)}${'☆'.repeat(3 - stars)}`} />
+          <Medal label={copy.crowns} value={`${'♛'.repeat(crowns)}${'♡'.repeat(3 - crowns)}`} />
+        </Animated.View>
+        <Animated.View entering={FadeInUp.delay(260)} style={styles.grid}>
           <Stat label={copy.accuracy} value={formatPercent(accuracy)} />
           <Stat label={copy.maxCombo} value={String(score.maxCombo)} />
+          <Stat label={copy.speed} value={`x${formatSpeed(speed)}`} />
           <Stat label={judgmentLabel.parfait} value={String(score.parfait)} />
-          <Stat label={judgmentLabel.bien} value={String(score.bien)} />
-          <Stat label={judgmentLabel.rate} value={String(score.rate)} />
+          <Stat label={judgmentLabel.super} value={String(score.super)} />
+          <Stat label={judgmentLabel.good} value={String(score.good)} />
         </Animated.View>
         <Text style={styles.hint}>{copy.resultsHint}</Text>
         <Pressable onPress={onReplay} style={[styles.primary, { backgroundColor: theme.hit }]}>
@@ -70,6 +91,15 @@ export function ResultsView({
           <Text style={styles.secondaryText}>{copy.libraryBack}</Text>
         </Pressable>
       </ScrollView>
+    </View>
+  );
+}
+
+function Medal({ label, value }: { label: string; value: string }) {
+  return (
+    <View style={styles.medal}>
+      <Text style={styles.medalValue}>{value}</Text>
+      <Text style={styles.statLabel}>{label}</Text>
     </View>
   );
 }
@@ -134,8 +164,37 @@ const styles = StyleSheet.create({
   },
   score: {
     color: '#fff',
-    fontFamily: 'Syne_700Bold',
+    fontFamily: 'Outfit_700Bold',
     fontSize: 36,
+  },
+  record: {
+    fontFamily: 'Syne_700Bold',
+    fontSize: 16,
+    letterSpacing: 0.4,
+  },
+  bestLine: {
+    color: 'rgba(255,255,255,0.72)',
+    fontFamily: 'Outfit_500Medium',
+    fontSize: 14,
+    marginTop: 4,
+  },
+  medals: {
+    flexDirection: 'row',
+    gap: 12,
+    marginTop: 18,
+  },
+  medal: {
+    flex: 1,
+    alignItems: 'center',
+    paddingVertical: 12,
+    paddingHorizontal: 8,
+    borderRadius: 18,
+    backgroundColor: 'rgba(255,255,255,0.06)',
+  },
+  medalValue: {
+    color: '#ffe08a',
+    fontSize: 22,
+    letterSpacing: 2,
   },
   scoreLabel: {
     color: 'rgba(255,255,255,0.55)',
@@ -164,7 +223,7 @@ const styles = StyleSheet.create({
   },
   statValue: {
     color: '#fff',
-    fontFamily: 'Syne_700Bold',
+    fontFamily: 'Outfit_700Bold',
     fontSize: 20,
   },
   statLabel: {

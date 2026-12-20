@@ -48,6 +48,10 @@ export function TrackCard({
                 <Text style={[styles.rank, { color: rankColor[best.rank] }]}>{best.rank}</Text>
                 <Text style={styles.score}>{formatScore(best.score)}</Text>
                 <Text style={styles.accuracy}>{formatPercent(best.accuracy)}</Text>
+                <Text style={styles.medals}>
+                  {'★'.repeat(best.stars)}
+                  {'☆'.repeat(Math.max(0, 3 - best.stars))} {best.crowns > 0 ? '♛'.repeat(best.crowns) : ''}
+                </Text>
               </>
             ) : (
               <Text style={styles.pending}>{problem ? copy.unavailable : ready ? copy.emptyScore : copy.preparing}</Text>
@@ -129,6 +133,11 @@ const styles = StyleSheet.create({
     color: 'rgba(255,255,255,0.6)',
     fontFamily: 'Outfit_500Medium',
     fontSize: 12,
+  },
+  medals: {
+    color: '#ffe08a',
+    fontSize: 12,
+    letterSpacing: 0.5,
   },
   pending: {
     color: 'rgba(255,255,255,0.45)',

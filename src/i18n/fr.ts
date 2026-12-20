@@ -39,8 +39,13 @@ export const copy = {
   bpm: 'Tempo',
   score: 'Score',
   fever: 'Fièvre',
-  results: 'Partition',
-  resultsHint: 'Chaque touche compte jusqu’à la dernière note.',
+  results: 'Résultat',
+  resultsHint: 'Une tuile manquée met fin à la partie.',
+  newRecord: 'Nouveau record !',
+  stars: 'Étoiles',
+  crowns: 'Couronnes',
+  speed: 'Vitesse',
+  gameOver: 'Partie terminée',
   emptyScore: 'Pas encore de score',
   hold: 'Tenue',
   back: 'Retour',
@@ -66,9 +71,10 @@ export const difficultyHint: Record<Difficulty, string> = {
 };
 
 export const judgmentLabel: Record<Judgment, string> = {
-  parfait: 'PARFAIT',
-  bien: 'BIEN',
-  rate: 'RATÉ',
+  parfait: 'Parfait',
+  super: 'Super',
+  good: 'Good',
+  rate: 'Raté',
 };
 
 export const rankLabel: Record<Rank, string> = {

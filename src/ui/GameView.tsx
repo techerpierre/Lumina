@@ -1,5 +1,5 @@
 import { setAudioModeAsync, useAudioPlayer } from 'expo-audio';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Pressable, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
 import Animated, {
   Easing,
@@ -14,22 +14,43 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { materializeSource, sourceUri, type PlaybackSource } from '../audio/files';
 import { audioSourceFor } from '../content/starters';
 import { getWallpaper } from '../content/wallpapers';
-import { emptyPlay, pressLane, releaseLane, resolveExpired, type HitEffect, type PlaySnapshot } from '../engine/play';
+import {
+  emptyPlay,
+  failTap,
+  nextPending,
+  pressLane,
+  releaseLane,
+  step,
+  type HitEffect,
+  type PlaySnapshot,
+} from '../engine/play';
+import { crownBanner, emptyTier, enterNextLoop, formatSpeed, revealStars, starsForProgress, type RunTier, type TierCount } from '../engine/progress';
 import { accuracyOf, isFever, rankFor, type ScoreState } from '../engine/scoring';
-import type { Difficulty, Judgment, Note } from '../engine/types';
+import {
+  APPROACH_MS,
+  HOLD_MIN_MS,
+  TAP_RATIO,
+  pointerOnTile,
+  tileHeightPx,
+  tileTopPx,
+} from '../engine/stage';
+import type { Difficulty, Judgment, Note, Rank } from '../engine/types';
 import { copy, judgmentLabel } from '../i18n/fr';
 import type { TrackRecord } from '../model/track';
+import { formatScore } from './format';
 import { hapticJudgment } from './haptics';
 import { ThemeBackground } from './ThemeBackground';
-
-const APPROACH_MS = 1650;
-const TILE_H = 104;
 
 export interface GameResult {
   score: ScoreState;
   accuracy: number;
-  rank: ReturnType<typeof rankFor>;
+  rank: Rank;
+  stars: TierCount;
+  crowns: TierCount;
+  speed: number;
 }
+
+const KEY_LANES: Record<string, number> = { KeyD: 0, KeyF: 1, KeyJ: 2, KeyK: 3 };
 
 export function GameView({
   track,
@@ -59,33 +80,44 @@ export function GameView({
   const shake = useSharedValue(0);
   const flash = useSharedValue(0);
   const comboScale = useSharedValue(1);
+  const holdRatio = useSharedValue(0);
+  const holdNote = useSharedValue('');
   const positionRef = useRef(0);
   const anchor = useRef({ ms: 0, at: 0, playing: false });
   const playRef = useRef<PlaySnapshot>(emptyPlay());
-  const phaseRef = useRef<'ready' | 'countdown' | 'playing' | 'paused' | 'done'>('ready');
+  const tierRef = useRef<RunTier>(emptyTier());
+  const phaseRef = useRef<'ready' | 'countdown' | 'playing' | 'paused' | 'over'>('ready');
   const finished = useRef(false);
+  const loopLock = useRef(false);
+  const loopAt = useRef(0);
+  const leadInRef = useRef<number | null>(null);
+  const leadingRef = useRef(false);
+  const leadEndsAt = useRef(0);
+  const leadLeft = useRef(0);
   const timers = useRef<Array<ReturnType<typeof setTimeout>>>([]);
   const onCompleteRef = useRef(onComplete);
   const durationRef = useRef(track.durationMs);
-  const absorbRef = useRef<(next: PlaySnapshot, effects: HitEffect[]) => void>(() => undefined);
+  const boardHeightRef = useRef(640);
   onCompleteRef.current = onComplete;
   durationRef.current = track.durationMs;
 
   const [phase, setPhase] = useState(phaseRef.current);
   const [play, setPlay] = useState(playRef.current);
+  const [tier, setTier] = useState(tierRef.current);
   const [count, setCount] = useState(3);
   const [now, setNow] = useState(0);
-  const [floats, setFloats] = useState<Array<{ id: number; judgment: Judgment }>>([]);
-  const [sparks, setSparks] = useState<Array<{ id: number; lane: number }>>([]);
+  const [banner, setBanner] = useState<string | null>(null);
+  const [missed, setMissed] = useState<{ lane: number; noteId?: string } | null>(null);
+  const [floats, setFloats] = useState<Array<{ id: number; judgment: Exclude<Judgment, 'rate'>; combo: number }>>([]);
+  const [sparks, setSparks] = useState<Array<{ id: number; lane: number; y: number }>>([]);
   const [pressed, setPressed] = useState([false, false, false, false]);
   const [board, setBoard] = useState({ width: windowWidth, height: 640 });
   const floatId = useRef(1);
+  boardHeightRef.current = board.height;
 
   const laneGap = 8;
   const side = 14;
   const laneWidth = (board.width - side * 2 - laneGap * 3) / 4;
-  const hitLine = Math.max(220, board.height * 0.8);
-  const pxPerMs = (hitLine + TILE_H) / APPROACH_MS;
 
   const setPhaseBoth = (next: typeof phaseRef.current) => {
     phaseRef.current = next;
@@ -97,23 +129,130 @@ export function GameView({
     timers.current = [];
   };
 
-  const finish = useCallback(() => {
-    if (finished.current || phaseRef.current !== 'playing') return;
+  const showBanner = (text: string) => {
+    setBanner(text);
+    const timer = setTimeout(() => setBanner((current) => (current === text ? null : current)), 1400);
+    timers.current.push(timer);
+  };
+
+  const applyRate = (speed: number) => {
+    try {
+      player.shouldCorrectPitch = false;
+      player.playbackRate = speed;
+      player.setPlaybackRate(speed, 'high');
+    } catch {
+      // Le lecteur peut refuser le débit avant le chargement.
+    }
+  };
+
+  const publish = (next: PlaySnapshot) => {
+    playRef.current = next;
+    holdRatio.value = next.hold?.awarded ?? 0;
+    holdNote.value = next.hold?.noteId ?? '';
+    setPlay(next);
+  };
+
+  const lose = (effects: HitEffect[]) => {
+    if (finished.current) return;
     finished.current = true;
-    setPhaseBoth('done');
+    setPhaseBoth('over');
+    const miss = effects.find((effect) => effect.type === 'miss');
+    if (miss && miss.type === 'miss') setMissed({ lane: miss.lane, noteId: miss.noteId });
+    flash.value = withSequence(withTiming(0.72, { duration: 80 }), withTiming(0.28, { duration: 420 }));
+    shake.value = withSequence(withTiming(-10, { duration: 40 }), withTiming(8, { duration: 40 }), withTiming(0, { duration: 80 }));
     try {
       player.pause();
     } catch {
       // Le lecteur peut déjà être libéré.
     }
-    const resolved = resolveExpired(playRef.current, notesRef.current, durationRef.current + 20000);
-    playRef.current = resolved.state;
-    setPlay(resolved.state);
-    const accuracy = accuracyOf(resolved.state.score);
-    onCompleteRef.current({ score: resolved.state.score, accuracy, rank: rankFor(accuracy) });
-  }, [player]);
-  const finishRef = useRef(finish);
-  finishRef.current = finish;
+    const timer = setTimeout(() => {
+      const accuracy = accuracyOf(playRef.current.score);
+      onCompleteRef.current({
+        score: playRef.current.score,
+        accuracy,
+        rank: rankFor(accuracy),
+        stars: tierRef.current.stars,
+        crowns: tierRef.current.crowns,
+        speed: tierRef.current.speed,
+      });
+    }, 520);
+    timers.current.push(timer);
+  };
+
+  const absorb = (next: PlaySnapshot, effects: HitEffect[]) => {
+    const previousCombo = playRef.current.score.combo;
+    publish(next);
+    if (next.score.combo !== previousCombo) {
+      comboScale.value = withSequence(withSpring(1.38, { damping: 7, stiffness: 240 }), withSpring(1));
+    }
+    const missedHit = effects.some((effect) => effect.type === 'miss');
+    const hit = effects.find((effect) => effect.type === 'hit');
+    if (missedHit) {
+      shake.value = withSequence(withTiming(-8, { duration: 36 }), withTiming(8, { duration: 36 }), withTiming(0, { duration: 50 }));
+      void hapticJudgment('rate');
+    }
+    if (hit && hit.type === 'hit') {
+      energy.value = withSequence(
+        withTiming(hit.judgment === 'parfait' ? 1 : hit.judgment === 'super' ? 0.72 : 0.45, { duration: 70 }),
+        withTiming(next.score.combo >= 20 ? 0.4 : 0.14, { duration: 520 }),
+      );
+      void hapticJudgment(hit.judgment);
+      const id = floatId.current++;
+      const note = notesRef.current.find((item) => item.lane === hit.lane && !playRef.current.judged[item.id]);
+      const y = note ? tileTopPx(positionRef.current, note, boardHeightRef.current) + 36 : boardHeightRef.current * 0.72;
+      setFloats((current) => [...current.slice(-3), { id, judgment: hit.judgment, combo: hit.combo }]);
+      setSparks((current) => [...current.slice(-5), { id, lane: hit.lane, y }]);
+      setTimeout(() => {
+        setFloats((current) => current.filter((item) => item.id !== id));
+        setSparks((current) => current.filter((item) => item.id !== id));
+      }, 760);
+    }
+    if (next.over) lose(effects);
+  };
+  const absorbRef = useRef(absorb);
+  absorbRef.current = absorb;
+  const loseRef = useRef(lose);
+  loseRef.current = lose;
+
+  const beginLoop = () => {
+    if (loopLock.current || phaseRef.current !== 'playing' || playRef.current.over) return;
+    if (performance.now() - loopAt.current < 700) return;
+    loopAt.current = performance.now();
+    loopLock.current = true;
+    const next = enterNextLoop(tierRef.current);
+    tierRef.current = next.tier;
+    setTier(next.tier);
+    const bannerText = next.tier.loop === 1 ? `Étoile 3 · ${next.banner}` : next.banner || crownBanner(next.tier.crowns, next.tier.speed);
+    showBanner(bannerText);
+    const cleared: PlaySnapshot = { ...playRef.current, judged: {}, hold: null };
+    publish(cleared);
+    applyRate(next.tier.speed);
+    void Promise.resolve(player.seekTo(0))
+      .then(() => {
+        anchor.current = { ms: 0, at: performance.now(), playing: true };
+        positionRef.current = 0;
+        clock.value = 0;
+        player.play();
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        let tries = 0;
+        const unlock = () => {
+          tries += 1;
+          let time = 0;
+          try {
+            time = player.currentTime * 1000;
+          } catch {
+            time = 0;
+          }
+          if (time < 500 || phaseRef.current !== 'playing' || tries > 120) loopLock.current = false;
+          else requestAnimationFrame(unlock);
+        };
+        requestAnimationFrame(unlock);
+      });
+  };
+  const beginLoopRef = useRef(beginLoop);
+  beginLoopRef.current = beginLoop;
 
   useEffect(() => {
     const next = audioSourceFor(track);
@@ -146,8 +285,9 @@ export function GameView({
   useEffect(() => {
     void setAudioModeAsync({ playsInSilentMode: true, interruptionMode: 'doNotMix' }).catch(() => undefined);
     player.loop = false;
+    applyRate(1);
     const subscription = player.addListener('playbackStatusUpdate', (status) => {
-      if (status.didJustFinish) finishRef.current();
+      if (status.didJustFinish) beginLoopRef.current();
     });
     return () => {
       subscription.remove();
@@ -159,7 +299,28 @@ export function GameView({
     };
   }, [player]);
 
+  useEffect(() => {
+    const first = notesRef.current[0]?.timeMs ?? APPROACH_MS;
+    const lead = Math.max(0, APPROACH_MS + 280 - first);
+    leadInRef.current = lead;
+    clock.value = -lead;
+    positionRef.current = -lead;
+    setNow(-lead);
+  }, [clock]);
+
   useEffect(() => () => clearTimers(), []);
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const previousAction = document.body.style.touchAction;
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.touchAction = 'none';
+    document.body.style.overflow = 'hidden';
+    return () => {
+      document.body.style.touchAction = previousAction;
+      document.body.style.overflow = previousOverflow;
+    };
+  }, []);
 
   useEffect(() => {
     let frame = 0;
@@ -168,164 +329,235 @@ export function GameView({
       frame = requestAnimationFrame(loop);
       let native = anchor.current.ms;
       let playingFlag = false;
-      let loaded = false;
+      let mediaDuration = durationRef.current;
       try {
         native = player.currentTime * 1000;
         playingFlag = player.playing;
-        loaded = player.isLoaded;
+        if (player.duration > 0) mediaDuration = player.duration * 1000;
       } catch {
         native = anchor.current.ms;
+      }
+      if (leadingRef.current && phaseRef.current === 'playing') {
+        const leadMs = performance.now() - leadEndsAt.current;
+        if (leadMs < 0) {
+          positionRef.current = leadMs;
+          clock.value = leadMs;
+          const resolved = step(playRef.current, notesRef.current, leadMs);
+          if (resolved.state !== playRef.current || resolved.effects.length > 0) absorbRef.current(resolved.state, resolved.effects);
+          const stamp = performance.now();
+          if (stamp - lastUi > 70) {
+            lastUi = stamp;
+            setNow(leadMs);
+          }
+          return;
+        }
+        leadingRef.current = false;
+        try {
+          player.play();
+        } catch {
+          // La lecture reprend sur l'horloge audio.
+        }
+        anchor.current = { ms: 0, at: performance.now(), playing: true };
       }
       const playing = playingFlag && phaseRef.current === 'playing';
       const previous = anchor.current;
       if (Math.abs(native - previous.ms) > 0.4 || playing !== previous.playing) {
         anchor.current = { ms: native, at: performance.now(), playing };
       }
-      const ms = anchor.current.playing
-        ? anchor.current.ms + (performance.now() - anchor.current.at)
-        : anchor.current.ms;
+      const speed = tierRef.current.speed;
+      const ms = anchor.current.playing ? anchor.current.ms + (performance.now() - anchor.current.at) * speed : anchor.current.ms;
       positionRef.current = ms;
       clock.value = ms;
-      if (phaseRef.current !== 'playing') return;
-      const resolved = resolveExpired(playRef.current, notesRef.current, ms);
-      if (resolved.effects.length > 0) absorbRef.current(resolved.state, resolved.effects);
+      if (phaseRef.current !== 'playing' || playRef.current.over) return;
+      const revealed = revealStars(tierRef.current, Math.min(ms, mediaDuration), mediaDuration);
+      if (revealed.banner) {
+        tierRef.current = revealed.tier;
+        setTier(revealed.tier);
+        showBanner(revealed.banner);
+      }
+      const resolved = step(playRef.current, notesRef.current, ms);
+      if (resolved.state !== playRef.current || resolved.effects.length > 0) {
+        const onlyTick = resolved.effects.length > 0 && resolved.effects.every((effect) => effect.type === 'hold-tick');
+        if (onlyTick) {
+          playRef.current = resolved.state;
+          holdRatio.value = resolved.state.hold?.awarded ?? 0;
+        } else absorbRef.current(resolved.state, resolved.effects);
+      }
       const stamp = performance.now();
-      if (stamp - lastUi > 80) {
+      if (stamp - lastUi > 70) {
         lastUi = stamp;
         setNow(ms);
+        if (playRef.current.hold) setPlay(playRef.current);
       }
-      const last = notesRef.current[notesRef.current.length - 1];
-      const end = Math.max(durationRef.current, last ? last.timeMs + last.durationMs + 900 : 0);
-      if (loaded && ms >= end - 30) finishRef.current();
+      if (!loopLock.current && native >= mediaDuration - 60) beginLoopRef.current();
     };
     frame = requestAnimationFrame(loop);
     return () => cancelAnimationFrame(frame);
-  }, [clock, player]);
+  }, [clock, holdRatio, holdNote, player]);
 
-  const absorb = (next: PlaySnapshot, effects: HitEffect[]) => {
-    const previousCombo = playRef.current.score.combo;
-    playRef.current = next;
-    setPlay(next);
-    if (next.score.combo !== previousCombo) {
-      comboScale.value = withSequence(withSpring(1.38, { damping: 7, stiffness: 240 }), withSpring(1));
-    }
-    const missed = effects.some((effect) => effect.type === 'miss');
-    const hit = effects.find((effect) => effect.type === 'hit');
-    if (missed) {
-      shake.value = withSequence(
-        withTiming(-8, { duration: 36 }),
-        withTiming(8, { duration: 36 }),
-        withTiming(-4, { duration: 36 }),
-        withTiming(0, { duration: 36 }),
-      );
-      flash.value = withSequence(withTiming(0.55, { duration: 40 }), withTiming(0, { duration: 260 }));
-      void hapticJudgment('rate');
-    }
-    if (hit && hit.type === 'hit') {
-      energy.value = withSequence(
-        withTiming(hit.judgment === 'parfait' ? 1 : 0.62, { duration: 70 }),
-        withTiming(next.score.combo >= 20 ? 0.4 : 0.14, { duration: 520 }),
-      );
-      void hapticJudgment(hit.judgment);
-      const id = floatId.current++;
-      setFloats((current) => [...current.slice(-3), { id, judgment: hit.judgment }]);
-      setSparks((current) => [...current.slice(-5), { id, lane: hit.lane }]);
-      setTimeout(() => {
-        setFloats((current) => current.filter((item) => item.id !== id));
-        setSparks((current) => current.filter((item) => item.id !== id));
-      }, 720);
-    } else if (missed) {
-      const id = floatId.current++;
-      setFloats((current) => [...current.slice(-3), { id, judgment: 'rate' }]);
-      setTimeout(() => setFloats((current) => current.filter((item) => item.id !== id)), 720);
-    }
+  const onLaneDown = (lane: number, y: number) => {
+    setPressed((current) => current.map((value, index) => (index === lane ? true : value)));
+    if (phaseRef.current !== 'playing' || playRef.current.over) return;
+    const note = nextPending(notesRef.current, playRef.current.judged);
+    const held = playRef.current.hold?.lane === lane;
+    const inside =
+      held || (note ? pointerOnTile(note, positionRef.current, lane, y, boardHeightRef.current) : false);
+    const result = inside
+      ? pressLane(playRef.current, notesRef.current, lane, positionRef.current)
+      : failTap(playRef.current, notesRef.current, lane);
+    if (result.state !== playRef.current || result.effects.length) absorb(result.state, result.effects);
   };
-  absorbRef.current = absorb;
+  const onLaneUp = (lane: number) => {
+    setPressed((current) => current.map((value, index) => (index === lane ? false : value)));
+    if (phaseRef.current !== 'playing' || playRef.current.over || finished.current) return;
+    const result = releaseLane(playRef.current, notesRef.current, lane, positionRef.current);
+    if (result.state !== playRef.current || result.effects.length) absorb(result.state, result.effects);
+  };
+  const downRef = useRef(onLaneDown);
+  const upRef = useRef(onLaneUp);
+  downRef.current = onLaneDown;
+  upRef.current = onLaneUp;
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const down = (event: KeyboardEvent) => {
+      const lane = KEY_LANES[event.code];
+      if (lane == null || event.repeat) return;
+      event.preventDefault();
+      const note = nextPending(notesRef.current, playRef.current.judged);
+      const y =
+        note && note.lane === lane
+          ? tileTopPx(positionRef.current, note, boardHeightRef.current) + tileHeightPx(note.durationMs, boardHeightRef.current) / 2
+          : -100;
+      downRef.current(lane, y);
+    };
+    const up = (event: KeyboardEvent) => {
+      const lane = KEY_LANES[event.code];
+      if (lane == null) return;
+      event.preventDefault();
+      upRef.current(lane);
+    };
+    window.addEventListener('keydown', down);
+    window.addEventListener('keyup', up);
+    return () => {
+      window.removeEventListener('keydown', down);
+      window.removeEventListener('keyup', up);
+    };
+  }, []);
+
+  const leadInMs = () => {
+    if (leadInRef.current == null) {
+      const first = notesRef.current[0]?.timeMs ?? APPROACH_MS;
+      leadInRef.current = Math.max(0, APPROACH_MS + 280 - first);
+    }
+    return leadInRef.current;
+  };
 
   const begin = async () => {
     if (phaseRef.current !== 'countdown') return;
-    await player.seekTo(0);
+    const lead = leadInMs();
+    setPhaseBoth('playing');
+    applyRate(tierRef.current.speed);
+    if (lead > 0) {
+      leadEndsAt.current = performance.now() + lead + 4000;
+      leadingRef.current = true;
+      clock.value = -lead;
+      positionRef.current = -lead;
+    }
+    try {
+      await player.seekTo(0);
+      player.pause();
+    } catch {
+      // Le morceau démarre quand même.
+    }
+    if (lead > 0) {
+      leadingRef.current = true;
+      leadEndsAt.current = performance.now() + lead;
+      clock.value = -lead;
+      positionRef.current = -lead;
+      return;
+    }
+    leadingRef.current = false;
     anchor.current = { ms: 0, at: performance.now(), playing: true };
     positionRef.current = 0;
     clock.value = 0;
     player.play();
-    setPhaseBoth('playing');
   };
 
   const launch = () => {
     if (!source || sourceError) return;
     clearTimers();
     finished.current = false;
+    loopLock.current = false;
+    leadingRef.current = false;
+    leadInRef.current = null;
     playRef.current = emptyPlay();
-    setPlay(playRef.current);
+    tierRef.current = emptyTier();
+    publish(playRef.current);
+    setTier(tierRef.current);
+    setMissed(null);
+    setBanner(null);
     setFloats([]);
     setSparks([]);
     setNow(0);
     positionRef.current = 0;
     clock.value = 0;
     anchor.current = { ms: 0, at: performance.now(), playing: false };
+    applyRate(1);
     void player.seekTo(0);
     player.play();
     player.pause();
     setCount(3);
     setPhaseBoth('countdown');
-    for (const step of [2, 1]) {
-      timers.current.push(setTimeout(() => setCount(step), (3 - step) * 680));
+    for (const value of [2, 1]) {
+      timers.current.push(setTimeout(() => setCount(value), (3 - value) * 680));
     }
-    timers.current.push(
-      setTimeout(() => {
-        void begin();
-      }, 2040),
-    );
+    timers.current.push(setTimeout(() => void begin(), 2040));
   };
 
   const pause = () => {
     if (phaseRef.current !== 'playing') return;
-    player.pause();
+    if (leadingRef.current) leadLeft.current = Math.max(0, leadEndsAt.current - performance.now());
+    else {
+      try {
+        player.pause();
+      } catch {
+        // déjà en pause
+      }
+    }
     setPhaseBoth('paused');
   };
 
   const resume = () => {
     if (phaseRef.current !== 'paused') return;
-    player.play();
     setPhaseBoth('playing');
-  };
-
-  const onLaneDown = (lane: number) => {
-    setPressed((current) => current.map((value, index) => (index === lane ? true : value)));
-    if (phaseRef.current !== 'playing') return;
-    const result = pressLane(playRef.current, notesRef.current, lane, positionRef.current);
-    if (result.state !== playRef.current || result.effects.length) absorb(result.state, result.effects);
-  };
-
-  const onLaneUp = (lane: number) => {
-    setPressed((current) => current.map((value, index) => (index === lane ? false : value)));
-    if (phaseRef.current !== 'playing') return;
-    const result = releaseLane(playRef.current, notesRef.current, lane, positionRef.current);
-    if (result.effects.length) absorb(result.state, result.effects);
+    if (leadingRef.current) leadEndsAt.current = performance.now() + leadLeft.current;
+    else player.play();
   };
 
   const visible = notesRef.current.filter((note) => {
-    if (play.judged[note.id]) return false;
-    const end = note.timeMs + note.durationMs;
-    return end > now - 280 && note.timeMs < now + APPROACH_MS + 120;
+    if (play.judged[note.id] && missed?.noteId !== note.id) return false;
+    const top = tileTopPx(now, note, board.height);
+    const height = tileHeightPx(note.durationMs, board.height);
+    return top < board.height + 30 && top + height > -30;
   });
+  const progress = durationRef.current > 0 ? Math.min(1, Math.max(0, now / durationRef.current)) : 0;
+  const shownStars = Math.max(tier.stars, tier.loop > 0 ? 3 : starsForProgress(progress));
 
-  const boardStyle = useAnimatedStyle(() => ({
-    transform: [{ translateX: shake.value }],
-  }));
+  const boardStyle = useAnimatedStyle(() => ({ transform: [{ translateX: shake.value }] }));
   const flashStyle = useAnimatedStyle(() => ({ opacity: flash.value }));
   const comboStyle = useAnimatedStyle(() => ({ transform: [{ scale: comboScale.value }] }));
-  const fever = isFever(play.score.combo);
+  const fever = isFever(play.score);
 
   return (
-    <View style={styles.root}>
+    <View style={[styles.root, { touchAction: 'none', userSelect: 'none' } as object]}>
       <ThemeBackground wallpaperId={track.wallpaperId} energy={energy} />
       <View style={[styles.header, { paddingTop: insets.top + 8 }]}>
         <Pressable onPress={phase === 'playing' ? pause : onExit} style={styles.iconButton} hitSlop={10}>
           <Text style={styles.iconText}>{phase === 'playing' ? 'II' : '‹'}</Text>
         </Pressable>
         <View style={styles.headerCenter}>
+          <Text style={styles.score}>{formatScore(play.score.score)}</Text>
           <Text style={styles.headerTitle} numberOfLines={1}>
             {track.title}
           </Text>
@@ -336,19 +568,38 @@ export function GameView({
           <Text style={styles.comboLabel}>{copy.combo}</Text>
         </Animated.View>
       </View>
+      <View style={styles.progressWrap}>
+        <View style={styles.progressTrack}>
+          <View style={[styles.progressFill, { width: `${progress * 100}%`, backgroundColor: theme.hit }]} />
+          {[1, 2, 3].map((star) => (
+            <Text key={star} style={[styles.star, { left: `${(star / 3) * 100}%` }, shownStars >= star && styles.starOn]}>
+              {shownStars >= star ? '★' : '☆'}
+            </Text>
+          ))}
+        </View>
+        <Text style={styles.progressMeta}>
+          {tier.crowns > 0 ? `${'♛'.repeat(tier.crowns)}  ` : ''}
+          x{formatSpeed(tier.speed)}
+        </Text>
+      </View>
 
       <Animated.View
         style={[styles.board, boardStyle]}
         onLayout={(event) => {
           const { width: nextWidth, height } = event.nativeEvent.layout;
-          setBoard((current) =>
-            current.width === nextWidth && current.height === height ? current : { width: nextWidth, height },
-          );
+          setBoard((current) => (current.width === nextWidth && current.height === height ? current : { width: nextWidth, height }));
         }}
       >
         <View style={[styles.lanes, { paddingHorizontal: side, gap: laneGap }]}>
           {Array.from({ length: 4 }, (_, lane) => (
-            <View key={lane} style={[styles.lane, pressed[lane] && { backgroundColor: 'rgba(255,255,255,0.05)' }]} />
+            <View
+              key={lane}
+              style={[
+                styles.lane,
+                pressed[lane] && styles.lanePressed,
+                missed?.lane === lane && styles.laneMiss,
+              ]}
+            />
           ))}
         </View>
         {visible.map((note) => (
@@ -356,84 +607,71 @@ export function GameView({
             key={note.id}
             note={note}
             clock={clock}
-            hitLine={hitLine}
-            pxPerMs={pxPerMs}
+            boardHeight={board.height}
             left={side + note.lane * (laneWidth + laneGap)}
             width={laneWidth}
             colors={theme.tile}
-            glow={theme.tileGlow}
+            glow={missed?.noteId === note.id ? '#ff4d6a' : theme.tileGlow}
+            missed={missed?.noteId === note.id}
+            holdRatio={holdRatio}
+            holdNote={holdNote}
           />
         ))}
-        <HitLine y={hitLine} color={theme.hit} bpm={track.bpm} clock={clock} width={board.width} />
         {sparks.map((spark) => (
-          <Spark
-            key={spark.id}
-            x={side + spark.lane * (laneWidth + laneGap) + laneWidth / 2}
-            y={hitLine}
-            color={theme.hit}
-          />
+          <Spark key={spark.id} x={side + spark.lane * (laneWidth + laneGap) + laneWidth / 2} y={spark.y} color={theme.hit} />
         ))}
-        <View style={[styles.judgeLayer, { top: hitLine - 92 }]} pointerEvents="none">
+        <View style={styles.judgeLayer} pointerEvents="none">
           {floats.map((item) => (
-            <JudgmentFloat key={item.id} judgment={item.judgment} />
+            <JudgmentFloat key={item.id} judgment={item.judgment} combo={item.combo} />
           ))}
         </View>
+        {banner ? (
+          <View pointerEvents="none" style={styles.bannerWrap}>
+            <Text style={[styles.banner, { color: theme.accent }]}>{banner}</Text>
+          </View>
+        ) : null}
         <Animated.View pointerEvents="none" style={[styles.flash, { backgroundColor: '#ff4d6a' }, flashStyle]} />
-        <View style={styles.touch} pointerEvents="box-none">
+        {phase === 'over' ? (
+          <View pointerEvents="none" style={styles.overLabel}>
+            <Text style={styles.overText}>{copy.gameOver}</Text>
+          </View>
+        ) : null}
+        <View style={[styles.touch, { paddingHorizontal: side, gap: laneGap }]} pointerEvents="box-none">
           {Array.from({ length: 4 }, (_, lane) => (
-            <Pressable
+            <View
               key={lane}
-              style={styles.touchLane}
-              onPressIn={() => onLaneDown(lane)}
-              onPressOut={() => onLaneUp(lane)}
+              style={styles.hitLane}
+              onStartShouldSetResponder={() => phaseRef.current === 'playing' && !playRef.current.over}
+              onMoveShouldSetResponder={() => false}
+              onResponderTerminationRequest={() => false}
+              onResponderGrant={(event) => onLaneDown(lane, event.nativeEvent.locationY)}
+              onResponderRelease={() => onLaneUp(lane)}
+              onResponderTerminate={() => onLaneUp(lane)}
             />
           ))}
         </View>
       </Animated.View>
 
-      {sourceError || phase === 'ready' || phase === 'countdown' ? (
+      {phase === 'ready' || phase === 'countdown' || phase === 'paused' || sourceError ? (
         <View style={styles.overlay}>
-          <View style={styles.overlayCard}>
-            {sourceError ? (
-              <>
-                <Text style={styles.readySmall}>{sourceError}</Text>
-                <Pressable onPress={onExit} style={[styles.launch, { backgroundColor: theme.hit }]}>
-                  <Text style={styles.launchText}>{copy.quit}</Text>
-                </Pressable>
-              </>
-            ) : phase === 'ready' ? (
-              <>
-                <Text style={styles.ready}>{source ? copy.ready : copy.preparing}</Text>
-                <Pressable
-                  onPress={launch}
-                  disabled={!source}
-                  style={[styles.launch, { backgroundColor: theme.hit, opacity: source ? 1 : 0.45 }]}
-                >
-                  <Text style={styles.launchText}>{copy.launch}</Text>
-                </Pressable>
-                <Pressable onPress={onExit} style={styles.ghost}>
-                  <Text style={styles.ghostText}>{copy.quit}</Text>
-                </Pressable>
-              </>
-            ) : (
-              <CountGlyph value={count} color={theme.hit} />
-            )}
-          </View>
-        </View>
-      ) : null}
-
-      {phase === 'paused' ? (
-        <View style={styles.overlay}>
-          <View style={styles.overlayCard}>
-            <Text style={styles.ready}>{copy.pause}</Text>
-            <Pressable onPress={resume} style={[styles.launch, { backgroundColor: theme.hit }]}>
-              <Text style={styles.launchText}>{copy.resume}</Text>
-            </Pressable>
-            <Pressable onPress={launch} style={styles.ghost}>
-              <Text style={styles.ghostText}>{copy.restart}</Text>
-            </Pressable>
-            <Pressable onPress={onExit} style={styles.ghost}>
-              <Text style={styles.ghostText}>{copy.quit}</Text>
+          <View style={styles.card}>
+            <Text style={styles.overlayTitle}>{track.title}</Text>
+            {sourceError ? <Text style={styles.error}>{sourceError}</Text> : null}
+            {phase === 'countdown' ? <CountGlyph value={count} color={theme.hit} /> : null}
+            {phase === 'ready' ? <Text style={styles.ready}>{copy.ready}</Text> : null}
+            {phase === 'paused' ? <Text style={styles.ready}>{copy.pause}</Text> : null}
+            {phase !== 'countdown' && !sourceError ? (
+              <Pressable onPress={phase === 'paused' ? resume : launch} style={[styles.primary, { backgroundColor: theme.hit }]}>
+                <Text style={styles.primaryText}>{phase === 'paused' ? copy.resume : copy.launch}</Text>
+              </Pressable>
+            ) : null}
+            {phase === 'paused' ? (
+              <Pressable onPress={launch} style={styles.secondary}>
+                <Text style={styles.secondaryText}>{copy.restart}</Text>
+              </Pressable>
+            ) : null}
+            <Pressable onPress={onExit} style={styles.secondary}>
+              <Text style={styles.secondaryText}>{copy.quit}</Text>
             </Pressable>
           </View>
         </View>
@@ -445,75 +683,68 @@ export function GameView({
 function Tile({
   note,
   clock,
-  hitLine,
-  pxPerMs,
+  boardHeight,
   left,
   width,
   colors,
   glow,
+  missed,
+  holdRatio,
+  holdNote,
 }: {
   note: Note;
   clock: SharedValue<number>;
-  hitLine: number;
-  pxPerMs: number;
+  boardHeight: number;
   left: number;
   width: number;
   colors: [string, string];
   glow: string;
+  missed: boolean;
+  holdRatio: SharedValue<number>;
+  holdNote: SharedValue<string>;
 }) {
   const style = useAnimatedStyle(() => {
-    const travel = (note.timeMs - clock.value) * pxPerMs;
-    const height = Math.max(TILE_H, note.durationMs * pxPerMs);
-    return {
-      height,
-      transform: [{ translateY: hitLine - travel - height }],
-    };
+    const tap = boardHeight * TAP_RATIO;
+    const height = note.durationMs >= HOLD_MIN_MS ? Math.max(tap, (note.durationMs * boardHeight) / APPROACH_MS) : tap;
+    const bottom = boardHeight - ((note.timeMs - clock.value) * boardHeight) / APPROACH_MS;
+    return { height, transform: [{ translateY: bottom - height }] };
+  });
+  const fillStyle = useAnimatedStyle(() => {
+    const tap = boardHeight * TAP_RATIO;
+    const height = note.durationMs >= HOLD_MIN_MS ? Math.max(tap, (note.durationMs * boardHeight) / APPROACH_MS) : tap;
+    return { height: holdNote.value === note.id ? Math.max(0, height * holdRatio.value) : 0 };
   });
   return (
-    <Animated.View pointerEvents="none" style={[styles.tile, { left, width, shadowColor: glow }, style]}>
-      <View style={[styles.tileFill, { backgroundColor: colors[1] }]}>
-        <View style={[styles.tileSheen, { backgroundColor: colors[0] }]} />
-        {note.durationMs > 0 ? <Text style={styles.hold}>{copy.hold}</Text> : null}
+    <Animated.View pointerEvents="none" style={[styles.tile, { left, width, shadowColor: glow }, missed && styles.tileMiss, style]}>
+      <View style={[styles.tileFill, { backgroundColor: missed ? '#ff4d6a' : colors[1] }]}>
+        <View style={[styles.tileSheen, { backgroundColor: missed ? '#ffd0d8' : colors[0] }]} />
+        {note.durationMs >= HOLD_MIN_MS ? (
+          <>
+            <Animated.View style={[styles.holdFill, { backgroundColor: colors[0] }, fillStyle]} />
+            <Text style={styles.holdLabel}>{copy.hold}</Text>
+          </>
+        ) : null}
       </View>
     </Animated.View>
   );
 }
 
-function HitLine({
-  y,
-  color,
-  bpm,
-  clock,
-  width,
-}: {
-  y: number;
-  color: string;
-  bpm: number;
-  clock: SharedValue<number>;
-  width: number;
-}) {
-  const style = useAnimatedStyle(() => {
-    const beat = 60000 / Math.max(60, bpm);
-    const phase = (clock.value % beat) / beat;
-    const pulse = Math.max(0, 1 - phase * 4);
-    return { opacity: 0.72 + pulse * 0.28, transform: [{ scaleY: 1 + pulse * 0.8 }] };
-  });
-  return (
-    <Animated.View pointerEvents="none" style={[styles.hitLine, { top: y, width: width - 20, backgroundColor: color }, style]} />
-  );
-}
-
-function JudgmentFloat({ judgment }: { judgment: Judgment }) {
+function JudgmentFloat({ judgment, combo }: { judgment: Exclude<Judgment, 'rate'>; combo: number }) {
   const progress = useSharedValue(0);
   useEffect(() => {
-    progress.value = withTiming(1, { duration: 680, easing: Easing.out(Easing.cubic) });
+    progress.value = withTiming(1, { duration: 720, easing: Easing.out(Easing.cubic) });
   }, [progress]);
   const style = useAnimatedStyle(() => ({
     opacity: 1 - progress.value,
-    transform: [{ translateY: -12 - progress.value * 46 }, { scale: 1 + progress.value * 0.08 }],
+    transform: [{ translateY: -8 - progress.value * 54 }, { scale: 1 + progress.value * 0.06 }],
   }));
-  const color = judgment === 'rate' ? '#ffb4c0' : judgment === 'bien' ? '#d8fff6' : '#ffffff';
-  return <Animated.Text style={[styles.judgment, { color }, style]}>{judgmentLabel[judgment]}</Animated.Text>;
+  const color = judgment === 'good' ? '#d8fff6' : judgment === 'super' ? '#ffe7a3' : '#ffffff';
+  return (
+    <Animated.View style={[styles.judgmentWrap, style]}>
+      <Text style={[styles.judgment, { color }]}>{judgmentLabel[judgment]}</Text>
+      {combo > 1 ? <Text style={styles.judgmentCombo}>{combo}×</Text> : null}
+    </Animated.View>
+  );
 }
 
 function Spark({ x, y, color }: { x: number; y: number; color: string }) {
@@ -551,25 +782,13 @@ function CountGlyph({ value, color }: { value: number; color: string }) {
     scale.value = withTiming(1.12, { duration: 560, easing: Easing.out(Easing.cubic) });
     opacity.value = withTiming(0.15, { duration: 640 });
   }, [opacity, scale, value]);
-  const style = useAnimatedStyle(() => ({
-    opacity: opacity.value,
-    transform: [{ scale: scale.value }],
-  }));
+  const style = useAnimatedStyle(() => ({ opacity: opacity.value, transform: [{ scale: scale.value }] }));
   return <Animated.Text style={[styles.count, { color }, style]}>{value}</Animated.Text>;
 }
 
 const styles = StyleSheet.create({
-  root: {
-    flex: 1,
-    backgroundColor: '#07060f',
-  },
-  header: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingHorizontal: 16,
-    gap: 10,
-    zIndex: 5,
-  },
+  root: { flex: 1, backgroundColor: '#07060f' },
+  header: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 16, gap: 10, zIndex: 5 },
   iconButton: {
     width: 44,
     height: 44,
@@ -580,205 +799,96 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: 'rgba(255,255,255,0.16)',
   },
-  iconText: {
-    color: '#fff',
-    fontFamily: 'Syne_700Bold',
-    fontSize: 18,
-  },
-  headerCenter: {
+  iconText: { color: '#fff', fontFamily: 'Syne_700Bold', fontSize: 18 },
+  headerCenter: { flex: 1, alignItems: 'center' },
+  score: { color: '#fff', fontFamily: 'Outfit_700Bold', fontSize: 28, lineHeight: 32 },
+  headerTitle: { color: 'rgba(255,255,255,0.72)', fontFamily: 'Outfit_500Medium', fontSize: 13 },
+  fever: { fontFamily: 'Syne_700Bold', fontSize: 12, letterSpacing: 2, textTransform: 'uppercase' },
+  comboBox: { minWidth: 64, alignItems: 'flex-end' },
+  comboValue: { color: '#fff', fontFamily: 'Outfit_700Bold', fontSize: 28, lineHeight: 30 },
+  comboLabel: { color: 'rgba(255,255,255,0.6)', fontFamily: 'Outfit_500Medium', fontSize: 11, letterSpacing: 1, textTransform: 'uppercase' },
+  progressWrap: { flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 18, marginTop: 8 },
+  progressTrack: {
     flex: 1,
-    alignItems: 'center',
+    height: 14,
+    borderRadius: 8,
+    backgroundColor: 'rgba(255,255,255,0.12)',
+    overflow: 'visible',
+    justifyContent: 'center',
   },
-  headerTitle: {
-    color: '#fff',
-    fontFamily: 'Outfit_600SemiBold',
-    fontSize: 15,
-  },
-  fever: {
-    fontFamily: 'Syne_700Bold',
-    fontSize: 12,
-    letterSpacing: 2,
-    textTransform: 'uppercase',
-  },
-  comboBox: {
-    minWidth: 64,
-    alignItems: 'flex-end',
-  },
-  comboValue: {
-    color: '#fff',
-    fontFamily: 'Syne_800ExtraBold',
-    fontSize: 28,
-    lineHeight: 30,
-  },
-  comboLabel: {
-    color: 'rgba(255,255,255,0.6)',
-    fontFamily: 'Outfit_500Medium',
-    fontSize: 11,
-    letterSpacing: 1,
-    textTransform: 'uppercase',
-  },
-  board: {
-    flex: 1,
-    marginTop: 8,
-    overflow: 'hidden',
-  },
-  lanes: {
-    position: 'absolute',
-    top: 0,
-    right: 0,
-    bottom: 0,
-    left: 0,
-    flexDirection: 'row',
-  },
-  lane: {
-    flex: 1,
-    borderLeftWidth: 1,
-    borderRightWidth: 1,
-    borderColor: 'rgba(255,255,255,0.06)',
-    backgroundColor: 'rgba(0,0,0,0.16)',
-  },
+  progressFill: { position: 'absolute', left: 0, top: 0, bottom: 0, borderRadius: 8 },
+  star: { position: 'absolute', marginLeft: -7, color: 'rgba(255,255,255,0.45)', fontSize: 13 },
+  starOn: { color: '#ffe08a' },
+  progressMeta: { color: '#fff', fontFamily: 'Outfit_600SemiBold', fontSize: 12, minWidth: 52, textAlign: 'right' },
+  board: { flex: 1, marginTop: 8, overflow: 'hidden' },
+  lanes: { position: 'absolute', top: 0, right: 0, bottom: 0, left: 0, flexDirection: 'row' },
+  lane: { flex: 1, borderRadius: 18, backgroundColor: 'rgba(255,255,255,0.03)' },
+  lanePressed: { backgroundColor: 'rgba(255,255,255,0.07)' },
+  laneMiss: { backgroundColor: 'rgba(255,77,106,0.45)' },
   tile: {
     position: 'absolute',
     top: 0,
-    borderRadius: 18,
-    shadowOpacity: 0.85,
+    borderRadius: 16,
+    shadowOpacity: 0.45,
     shadowRadius: 16,
-    shadowOffset: { width: 0, height: 0 },
+    shadowOffset: { width: 0, height: 8 },
     elevation: 8,
   },
-  tileFill: {
-    flex: 1,
-    borderRadius: 18,
-    overflow: 'hidden',
-    borderWidth: 1,
-    borderColor: 'rgba(255,255,255,0.55)',
-  },
-  tileSheen: {
+  tileMiss: { shadowColor: '#ff4d6a' },
+  tileFill: { flex: 1, borderRadius: 16, overflow: 'hidden', borderWidth: 1, borderColor: 'rgba(255,255,255,0.28)' },
+  tileSheen: { position: 'absolute', left: 8, right: 8, top: 8, height: 10, borderRadius: 8, opacity: 0.9 },
+  holdFill: { position: 'absolute', left: 0, right: 0, bottom: 0, opacity: 0.9 },
+  holdLabel: {
     position: 'absolute',
-    top: 0,
+    top: 22,
     left: 0,
     right: 0,
-    height: 18,
-    opacity: 0.9,
-  },
-  hold: {
-    position: 'absolute',
-    bottom: 10,
-    alignSelf: 'center',
-    color: 'rgba(20,10,30,0.72)',
-    fontFamily: 'Outfit_700Bold',
-    fontSize: 11,
-    letterSpacing: 1.2,
-  },
-  hitLine: {
-    position: 'absolute',
-    left: 10,
-    height: 4,
-    borderRadius: 4,
-    shadowColor: '#fff',
-    shadowOpacity: 0.8,
-    shadowRadius: 12,
-  },
-  judgeLayer: {
-    position: 'absolute',
-    left: 0,
-    right: 0,
-    alignItems: 'center',
-  },
-  judgment: {
-    fontFamily: 'Syne_800ExtraBold',
-    fontSize: 28,
-    letterSpacing: 1.5,
-  },
-  flash: {
-    position: 'absolute',
-    top: 0,
-    right: 0,
-    bottom: 0,
-    left: 0,
-  },
-  touch: {
-    position: 'absolute',
-    top: 0,
-    right: 0,
-    bottom: 0,
-    left: 0,
-    flexDirection: 'row',
-  },
-  touchLane: {
-    flex: 1,
-  },
-  sparkOrigin: {
-    position: 'absolute',
-    width: 80,
-    height: 36,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  spark: {
-    position: 'absolute',
-    width: 7,
-    height: 7,
-    borderRadius: 4,
-  },
-  overlay: {
-    position: 'absolute',
-    top: 0,
-    right: 0,
-    bottom: 0,
-    left: 0,
-    backgroundColor: 'rgba(5, 4, 12, 0.72)',
-    alignItems: 'center',
-    justifyContent: 'center',
-    padding: 24,
-    zIndex: 6,
-  },
-  overlayCard: {
-    width: '100%',
-    maxWidth: 340,
-    alignItems: 'center',
-    gap: 14,
-    paddingVertical: 28,
-    paddingHorizontal: 22,
-    borderRadius: 28,
-    backgroundColor: '#120e1c',
-    borderWidth: 1,
-    borderColor: 'rgba(255,255,255,0.14)',
-  },
-  ready: {
-    color: '#fff',
-    fontFamily: 'Syne_800ExtraBold',
-    fontSize: 42,
     textAlign: 'center',
-  },
-  readySmall: {
-    color: '#fff',
-    fontFamily: 'Outfit_500Medium',
-    fontSize: 18,
-    textAlign: 'center',
-    lineHeight: 26,
-  },
-  launch: {
-    paddingHorizontal: 36,
-    paddingVertical: 14,
-    borderRadius: 999,
-  },
-  launchText: {
     color: '#1a1020',
+    fontFamily: 'Outfit_700Bold',
+    fontSize: 13,
+    letterSpacing: 1,
+    textTransform: 'uppercase',
+  },
+  touch: { ...StyleSheet.absoluteFill, flexDirection: 'row' },
+  hitLane: { flex: 1 },
+  judgeLayer: { position: 'absolute', left: 0, right: 0, top: '42%', alignItems: 'center' },
+  judgmentWrap: { alignItems: 'center' },
+  judgment: { fontFamily: 'Syne_800ExtraBold', fontSize: 32, letterSpacing: 0.5 },
+  judgmentCombo: { color: '#fff', fontFamily: 'Outfit_600SemiBold', fontSize: 16, marginTop: -2 },
+  bannerWrap: { position: 'absolute', top: 18, left: 16, right: 16, alignItems: 'center' },
+  banner: {
+    backgroundColor: 'rgba(8,6,16,0.82)',
+    overflow: 'hidden',
+    borderRadius: 16,
+    paddingHorizontal: 16,
+    paddingVertical: 10,
     fontFamily: 'Syne_700Bold',
-    fontSize: 18,
-  },
-  ghost: {
-    paddingHorizontal: 18,
-    paddingVertical: 8,
-  },
-  ghostText: {
-    color: '#fff',
-    fontFamily: 'Outfit_600SemiBold',
     fontSize: 16,
   },
-  count: {
-    fontFamily: 'Syne_800ExtraBold',
-    fontSize: 120,
+  flash: { ...StyleSheet.absoluteFill },
+  overLabel: { ...StyleSheet.absoluteFill, alignItems: 'center', justifyContent: 'center' },
+  overText: { color: '#fff', fontFamily: 'Syne_800ExtraBold', fontSize: 28 },
+  sparkOrigin: { position: 'absolute', width: 80, height: 36, alignItems: 'center', justifyContent: 'center' },
+  spark: { position: 'absolute', width: 7, height: 7, borderRadius: 4 },
+  overlay: { ...StyleSheet.absoluteFill, backgroundColor: 'rgba(5,4,12,0.72)', alignItems: 'center', justifyContent: 'center', padding: 24 },
+  card: {
+    width: '100%',
+    maxWidth: 360,
+    backgroundColor: '#120e1c',
+    borderRadius: 28,
+    padding: 22,
+    gap: 12,
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.12)',
+    alignItems: 'center',
   },
+  overlayTitle: { color: '#fff', fontFamily: 'Syne_700Bold', fontSize: 24, textAlign: 'center' },
+  ready: { color: 'rgba(255,255,255,0.75)', fontFamily: 'Outfit_500Medium', fontSize: 16 },
+  error: { color: '#ffb4c0', fontFamily: 'Outfit_500Medium', fontSize: 14, textAlign: 'center' },
+  primary: { borderRadius: 16, paddingVertical: 14, paddingHorizontal: 22, alignSelf: 'stretch', alignItems: 'center' },
+  primaryText: { color: '#140c16', fontFamily: 'Syne_700Bold', fontSize: 16 },
+  secondary: { paddingVertical: 8 },
+  secondaryText: { color: '#fff', fontFamily: 'Outfit_600SemiBold', fontSize: 15 },
+  count: { fontFamily: 'Syne_800ExtraBold', fontSize: 72, lineHeight: 80 },
 });

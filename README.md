@@ -17,7 +17,8 @@ Puis ouvre le projet dans Expo Go, un simulateur, ou le navigateur avec `npx exp
 
 - La bibliothèque liste les morceaux intégrés et ceux que tu importes.
 - Choisis la difficulté (**Facile**, **Normal**, **Difficile**) et un fond d’écran.
-- Lance la partie, touche la colonne quand la tuile atteint la ligne lumineuse.
+- Lance la partie et touche la tuile n’importe où tant qu’elle est à l’écran. Une touche à côté, ou une tuile qui sort par le bas, arrête la partie.
+- Les notes tenues se jouent en gardant le doigt. Trois étoiles jalonnent le morceau, puis trois couronnes accélèrent la musique.
 - Une note tenue se garde jusqu’à la fin de la barre.
 - Le score, la précision, le combo et le rang restent enregistrés sur l’appareil. Le son importé aussi : dans un fichier sur téléphone, dans le stockage du navigateur sur le web.
 

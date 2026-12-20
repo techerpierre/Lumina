@@ -241,8 +241,8 @@ function holdDurationMs(frames: Frame[], index: number, sampleRate: number): num
     last = i;
   }
   const ms = ((last - index) * HOP * 1000) / sampleRate;
-  if (ms < 420) return 0;
-  return Math.min(1400, Math.round(ms - 50));
+  if (ms < 300) return 0;
+  return Math.min(1600, Math.round(ms - 40));
 }
 
 interface RichOnset extends Onset {

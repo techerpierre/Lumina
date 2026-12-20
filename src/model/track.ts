@@ -8,6 +8,9 @@ export interface BestScore {
   maxCombo: number;
   rank: Rank;
   playedAt: number;
+  stars: number;
+  crowns: number;
+  speed: number;
 }
 
 export interface TrackRecord {
@@ -51,8 +54,22 @@ export function isCurrentAnalysis(track: TrackRecord): boolean {
   return track.prepared && track.failure === null && track.analysisVersion === ANALYSIS_VERSION;
 }
 
+export function normalizeBest(best: BestScore | null | undefined): BestScore | null {
+  if (!best || typeof best.score !== 'number') return null;
+  return {
+    score: best.score,
+    accuracy: typeof best.accuracy === 'number' ? best.accuracy : 0,
+    maxCombo: typeof best.maxCombo === 'number' ? best.maxCombo : 0,
+    rank: best.rank ?? 'D',
+    playedAt: typeof best.playedAt === 'number' ? best.playedAt : 0,
+    stars: typeof best.stars === 'number' ? best.stars : 0,
+    crowns: typeof best.crowns === 'number' ? best.crowns : 0,
+    speed: typeof best.speed === 'number' ? best.speed : 1,
+  };
+}
+
 export function bestOf(track: TrackRecord): BestScore | null {
-  return track.best[track.selectedDifficulty];
+  return normalizeBest(track.best[track.selectedDifficulty]);
 }
 
 export { ANALYSIS_VERSION, DIFFICULTIES };

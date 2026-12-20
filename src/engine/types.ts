@@ -2,7 +2,7 @@ export type Difficulty = 'facile' | 'normal' | 'difficile';
 
 export const DIFFICULTIES: Difficulty[] = ['facile', 'normal', 'difficile'];
 
-export type Judgment = 'parfait' | 'bien' | 'rate';
+export type Judgment = 'parfait' | 'super' | 'good' | 'rate';
 
 export type Rank = 'S' | 'A' | 'B' | 'C' | 'D';
 
@@ -43,10 +43,10 @@ export interface AnalysisResult extends OnsetDetection {
   beatmaps: Record<Difficulty, Beatmap>;
 }
 
-export const ANALYSIS_VERSION = 1;
+export const ANALYSIS_VERSION = 2;
 export const MAX_TRACK_SECONDS = 7 * 60;
 export const MIN_TRACK_SECONDS = 2;
 
-export const PARFAIT_MS = 50;
-export const BIEN_MS = 110;
+export const PARFAIT_MS = 70;
+export const SUPER_MS = 160;
 export const FEVER_COMBO = 20;

@@ -19,7 +19,12 @@ interface LibraryApi {
   updateTrack: (id: string, patch: Partial<TrackRecord>) => Promise<void>;
   removeTrack: (id: string) => Promise<void>;
   addTrack: (track: TrackRecord) => Promise<void>;
-  recordScore: (id: string, difficulty: Difficulty, score: ScoreState) => Promise<BestScore>;
+  recordScore: (
+    id: string,
+    difficulty: Difficulty,
+    score: ScoreState,
+    tier: { stars: number; crowns: number; speed: number },
+  ) => Promise<BestScore>;
   retry: (id: string) => void;
 }
 
@@ -126,7 +131,7 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
   );
 
   const recordScore = useCallback(
-    async (id: string, difficulty: Difficulty, score: ScoreState) => {
+    async (id: string, difficulty: Difficulty, score: ScoreState, tier: { stars: number; crowns: number; speed: number }) => {
       const accuracy = accuracyOf(score);
       const candidate: BestScore = {
         score: score.score,
@@ -134,16 +139,34 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
         maxCombo: score.maxCombo,
         rank: rankFor(accuracy),
         playedAt: Date.now(),
+        stars: tier.stars,
+        crowns: tier.crowns,
+        speed: tier.speed,
       };
       const next = tracksRef.current.map((track) => {
         if (track.id !== id) return track;
         const previous = track.best[difficulty];
+        const stars = Math.max(previous?.stars ?? 0, tier.stars);
+        const crowns = Math.max(previous?.crowns ?? 0, tier.crowns);
+        const speed = Math.max(previous?.speed ?? 1, tier.speed);
         const better =
           !previous ||
           candidate.score > previous.score ||
           (candidate.score === previous.score && candidate.accuracy > previous.accuracy);
-        if (!better) return track;
-        return { ...track, best: { ...track.best, [difficulty]: candidate } };
+        const merged: BestScore = better
+          ? { ...candidate, stars, crowns, speed }
+          : { ...previous, stars, crowns, speed };
+        if (
+          previous &&
+          previous.score === merged.score &&
+          previous.accuracy === merged.accuracy &&
+          previous.stars === merged.stars &&
+          previous.crowns === merged.crowns &&
+          previous.speed === merged.speed
+        ) {
+          return track;
+        }
+        return { ...track, best: { ...track.best, [difficulty]: merged } };
       });
       await commit(next);
       return candidate;

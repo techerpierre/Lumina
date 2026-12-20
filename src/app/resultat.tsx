@@ -21,6 +21,11 @@ export default function ResultScreen() {
       score={result.score}
       accuracy={result.accuracy}
       rank={result.rank}
+      stars={result.stars}
+      crowns={result.crowns}
+      speed={result.speed}
+      bestScore={result.bestScore}
+      isRecord={result.isRecord}
       onReplay={() => router.replace(`/jeu/${result.trackId}`)}
       onLibrary={() => router.replace('/')}
     />

@@ -74,7 +74,9 @@ export default function TrackScreen() {
         </View>
         {best ? (
           <Text style={styles.best}>
-            {copy.best} · {formatScore(best.score)} · {formatPercent(best.accuracy)}
+            {copy.best} · {formatScore(best.score)} · {formatPercent(best.accuracy)} · {'★'.repeat(best.stars)}
+            {'☆'.repeat(Math.max(0, 3 - best.stars))}
+            {best.crowns > 0 ? ` · ${'♛'.repeat(best.crowns)}` : ''}
           </Text>
         ) : (
           <Text style={styles.best}>{issue ? copy.unavailable : ready ? copy.emptyScore : copy.preparing}</Text>

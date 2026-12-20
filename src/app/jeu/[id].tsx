@@ -31,6 +31,9 @@ export default function GameScreen() {
         difficulty={track.selectedDifficulty}
         onExit={() => router.back()}
         onComplete={(result) => {
+          const previous = track.best[track.selectedDifficulty];
+          const scored = result.score.score > 0 || result.stars > 0 || result.crowns > 0;
+          const isRecord = result.score.score > 0 && (!previous || result.score.score > previous.score);
           session.setResult({
             trackId: track.id,
             title: track.title,
@@ -39,8 +42,19 @@ export default function GameScreen() {
             score: result.score,
             accuracy: result.accuracy,
             rank: result.rank,
+            stars: result.stars,
+            crowns: result.crowns,
+            speed: result.speed,
+            bestScore: Math.max(previous?.score ?? 0, result.score.score),
+            isRecord,
           });
-          void recordScore(track.id, track.selectedDifficulty, result.score);
+          if (scored) {
+            void recordScore(track.id, track.selectedDifficulty, result.score, {
+              stars: result.stars,
+              crowns: result.crowns,
+              speed: result.speed,
+            });
+          }
           router.replace('/resultat');
         }}
       />

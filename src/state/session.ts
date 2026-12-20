@@ -1,4 +1,5 @@
 import type { DocumentPickerAsset } from 'expo-document-picker';
+import type { TierCount } from '../engine/progress';
 import type { ScoreState } from '../engine/scoring';
 import type { Difficulty, Rank } from '../engine/types';
 
@@ -15,6 +16,11 @@ export interface RunResult {
   score: ScoreState;
   accuracy: number;
   rank: Rank;
+  stars: TierCount;
+  crowns: TierCount;
+  speed: number;
+  bestScore: number;
+  isRecord: boolean;
 }
 
 let pending: PendingImport | null = null;
