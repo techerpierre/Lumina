@@ -1,0 +1,39 @@
+import type { DocumentPickerAsset } from 'expo-document-picker';
+import type { ScoreState } from '../engine/scoring';
+import type { Difficulty, Rank } from '../engine/types';
+
+export interface PendingImport {
+  asset: DocumentPickerAsset;
+  title: string;
+}
+
+export interface RunResult {
+  trackId: string;
+  title: string;
+  difficulty: Difficulty;
+  wallpaperId: string;
+  score: ScoreState;
+  accuracy: number;
+  rank: Rank;
+}
+
+let pending: PendingImport | null = null;
+let result: RunResult | null = null;
+
+export const session = {
+  setPending(value: PendingImport | null) {
+    pending = value;
+  },
+  peekPending() {
+    return pending;
+  },
+  clearPending() {
+    pending = null;
+  },
+  setResult(value: RunResult) {
+    result = value;
+  },
+  getResult() {
+    return result;
+  },
+};
